@@ -86,7 +86,8 @@ def run_premarket_daily(*, project, config, config_path, target, cutoff, start, 
         atomic_json(directory / "result.json", record)
         return record
     try:
-        schedule = resolve_schedule(now, services.calendar(now), report_date=target)
+        calendar = services.calendar(now)
+        schedule = resolve_schedule(now, calendar, report_date=target)
     except (ValueError, OSError):
         return finish("calendar_unverified", 2, failure_reason="premarket_calendar_unverified")
     if cutoff is not None and aware(cutoff) != aware(schedule["news_cutoff_at"]):
@@ -182,9 +183,19 @@ def run_premarket_daily(*, project, config, config_path, target, cutoff, start, 
             record['module_statuses']['decision']='insufficient' if assessment['state']=='undetermined' else 'ok'
             company = merge_company_reviews(prepared["preselection"], news.get("company_reviews", {}), prepared.get("financial_review"))
             candidates = finalize_candidates(prepared["preselection"], company_reviews=company, stance=assessment, events=events)
+            from ..premarket.shadow_inputs import unavailable_inputs
+            from ..premarket.shadow_tracking import prepare_industry_experiment, record_followups
+            rank_inputs = prepared.get('shadow_inputs')
+            if rank_inputs is None:
+                rank_inputs = unavailable_inputs(prepared['preselection'].get('selection_id'), schedule['market_as_of_date'],
+                                                 '本期缺少已核验的个股评分输入')
+            industry = prepare_industry_experiment(project, config.sector_config, schedule, prepared, archives,
+                                                  calendar=calendar, as_of=clock.now())
+            record['module_statuses']['industry_shadow'] = industry['status']
             report = build_brief(schedule=schedule, market=prepared["market"], market_state=assessment, candidates=candidates,
                 events=events, coverage=coverage, previous=prior, generated_at=clock.now().isoformat(),
-                shadow_inputs=prepared.get('shadow_inputs'), company_review_version=news.get('company_review_version'))
+                shadow_inputs=rank_inputs, company_review_version=news.get('company_review_version'),
+                industry_shadow=industry, trigger_kind=record['trigger_kind'], forced_run=force)
             if report.get('shadow_analysis'):
                 record['module_statuses']['shadow_analysis'] = report['shadow_analysis']['status']
             covered_until = coverage.get("covered_until_at")
@@ -198,17 +209,8 @@ def run_premarket_daily(*, project, config, config_path, target, cutoff, start, 
             while clock.now() < aware(schedule["publication_due_at"]):
                 clock.sleep(min(1, (aware(schedule["publication_due_at"])-clock.now()).total_seconds()))
             published = publish_brief(project, report, now=clock.now())
-            if report.get('shadow_analysis'):
-                from ..premarket.shadow_tracking import track_shadow_history
-                try:
-                    record['shadow_followup'] = track_shadow_history(project, archives, prepared, directory,
-                        as_of=clock.now().date().isoformat())
-                    record['module_statuses']['shadow_followup'] = record['shadow_followup']['status']
-                except (ValueError, OSError, KeyError, TypeError, RuntimeError) as exc:
-                    # Optional local research runs after publication. A failure
-                    # is observable and must never turn a published report into a retry.
-                    record['module_statuses']['shadow_followup'] = 'unavailable'
-                    record.setdefault('errors', []).append({'stage': 'shadow_followup', 'type': type(exc).__name__})
+            record_followups(project, archives, prepared, directory, published, calendar=calendar,
+                             as_of=clock.now(), record=record)
             return finish("ok" if report["research_status"] == "ready" else "partial",
                 0 if report["research_status"] == "ready" else 1, generation_status="ok", report=published)
     except AlreadyRunning:

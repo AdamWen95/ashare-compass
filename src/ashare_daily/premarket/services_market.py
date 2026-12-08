@@ -37,7 +37,7 @@ def _available_market(project, sector, packet, selection, schedule, directory, m
             gaps.append("指数补充未完成：" + type(exc).__name__)
     basis = market_basis_universe(packet,schedule['market_as_of_date']) if selection.get('research_coverage') else packet['universe']
     market = market_snapshot(universe=basis, quotes=packet["quotes"].get("rows", []),
-        benchmark=benchmark or {}, market_date=schedule["market_as_of_date"])
+        benchmark=benchmark or {}, market_date=schedule["market_as_of_date"], research_coverage=selection.get("research_coverage"))
     market.update(status="partial", preparation_limitations=gaps)
     if selection.get('research_coverage'):
         market['research_coverage']=deepcopy(selection['research_coverage'])
@@ -204,7 +204,7 @@ def prepare_collected_market(project, config, schedule, directory, seconds, pack
                 for row in preselection["candidates"]}
     basis=market_basis_universe(packet,schedule['market_as_of_date']) if allow_partial else packet['universe']
     market = market_snapshot(universe=basis, quotes=packet["quotes"].get("rows", []),
-        benchmark=benchmark, market_date=schedule["market_as_of_date"])
+        benchmark=benchmark, market_date=schedule["market_as_of_date"], research_coverage=selection.get("research_coverage"))
     if selection.get('research_coverage'):
         market['research_coverage'] = deepcopy(selection['research_coverage'])
     result = {"market": market, "preselection": preselection, "company_reviews": {}, "financial_review": financials,

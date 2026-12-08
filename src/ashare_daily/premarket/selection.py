@@ -66,7 +66,7 @@ def _verify_binding(selection, packet):
         raise ValueError("relative_comparison_packet_binding_mismatch")
 
 
-def _ordinary_members(universe):
+def _ordinary_members(universe, unclassified_ids=()):
     members, identities, symbols = {}, set(), set()
     for member in universe.get("members", []):
         identity, symbol = member.get("security_id"), symbol_of(member)
@@ -74,6 +74,8 @@ def _ordinary_members(universe):
             raise ValueError("relative_universe_identity_conflict")
         identities.add(identity)
         symbols.add(symbol)
+        if identity in unclassified_ids:
+            continue
         if member.get("metadata_verified") is not True or member.get("metadata_conflict"):
             raise ValueError("relative_universe_identity_unverified")
         if member.get("security_type") in KNOWN_OTHER_TYPES:
@@ -213,10 +215,25 @@ def build_observation_selection(strict_selection, packet, *, allow_partial=False
     """
     _verify_binding(strict_selection, packet)
     coverage = None
+    unclassified = []
     if allow_partial:
         from ..universe_coverage import assess_universe_coverage
         coverage = assess_universe_coverage(packet['universe'])
-    members = _ordinary_members(packet["universe"])
+        unclassified = coverage.get('unclassified_members', [])
+        if unclassified:
+            catalog = packet['catalog']
+            if (catalog.get('provider') != 'exchange_lists' or catalog.get('complete') is not True
+                    or catalog.get('boundary_verified') is not True
+                    or catalog.get('universe_content_hash') != packet['universe']['content_hash']
+                    or catalog.get('unclassified_members') != unclassified):
+                raise ValueError('relative_unclassified_source_binding_invalid')
+    members = _ordinary_members(packet["universe"], {row['security_id'] for row in unclassified})
+    if unclassified:
+        excluded_codes = {row['code'] for row in unclassified}
+        excluded_ids = {row['security_id'] for row in unclassified}
+        if any(event['security_id'] in excluded_ids or event.get('exchange') == 'SSE' and event.get('code') in excluded_codes
+               for event in security_events):
+            raise ValueError('premarket_unclassified_exit_identity_conflict')
     from .security_events import excluded_event_ids
     excluded_ids=excluded_event_ids(security_events,members)
     quotes, baseline, market_mean, market_advancing = _market_quotes(strict_selection, packet, members, allow_partial=allow_partial)

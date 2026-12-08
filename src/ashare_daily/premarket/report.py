@@ -7,7 +7,7 @@ from datetime import date
 from ..sector_selection import digest
 from .contracts import (SCHEMA, READABLE_SCHEMAS, STANCE_VERSION, RECOMMENDATION_VERSION,
     OBSERVATION_SCHEMA, OBSERVATION_SCHEMAS, COVERAGE_SCHEMA, COVERAGE_VERSION, STATE_SCHEMA, STATE_SCHEMAS, SHADOW_SCHEMA, SHADOW_SCHEMAS, REVIEW_SCHEMA,
-    INDEPENDENT_STANCE_VERSION, OBSERVATION_VERSION, aware, decimal)
+    EXPERIMENT_SCHEMA, INDEPENDENT_STANCE_VERSION, OBSERVATION_VERSION, aware, decimal)
 from .coverage import validate_coverage, coverage_notice, comparison_label
 from .decisions import decide_stance
 from .market_states import classify_market_state, VERSION as STATE_VERSION
@@ -16,7 +16,8 @@ NOTICE = "3–10个交易日短线波段研究；姿态是整体市场倾向，�
 
 
 def build_brief(*, schedule, market, candidates, events, coverage, previous, generated_at,
-                stance=None, market_state=None, shadow_inputs=None, company_review_version=None) -> dict:
+                stance=None, market_state=None, shadow_inputs=None, company_review_version=None,
+                industry_shadow=None, trigger_kind=None, forced_run=False) -> dict:
     if (stance is None)==(market_state is None):
         raise ValueError('premarket_assessment_required')
     phased = market_state is not None
@@ -43,8 +44,13 @@ def build_brief(*, schedule, market, candidates, events, coverage, previous, gen
             if company_review_version != COMPANY_VERSION:
                 raise ValueError('premarket_company_version_invalid')
             schema = REVIEW_SCHEMA
+    if industry_shadow is not None:
+        if not phased or shadow_inputs is None:
+            raise ValueError('premarket_experiment_requires_shadow_inputs')
+        schema = EXPERIMENT_SCHEMA
     recommendation = preselection['rule_version'] if observation else RECOMMENDATION_VERSION
-    comparable = (previous is not None and previous.get("schema_version") == schema
+    comparable_schemas = STATE_SCHEMAS if schema == EXPERIMENT_SCHEMA else {schema}
+    comparable = (previous is not None and previous.get("schema_version") in comparable_schemas
         and previous.get("rule_versions", {}).get("recommendation") == recommendation)
     comparable_previous = previous if comparable else {}
     old_directions = {d["sector_id"] for d in comparable_previous.get("directions", [])}
@@ -108,10 +114,17 @@ def build_brief(*, schedule, market, candidates, events, coverage, previous, gen
         report = attach_shadow_analysis(report, shadow_inputs)
         report['rule_versions']['shadow'] = VERSION
         report['input_hashes']['shadow'] = digest(shadow_inputs)
-    if schema == REVIEW_SCHEMA:
+    if company_review_version is not None and schema in {REVIEW_SCHEMA, EXPERIMENT_SCHEMA}:
         from .announcement_review import company_progress
         report['rule_versions']['company_review'] = company_review_version
         report['company_review_progress'] = {row['security_id']: company_progress(row.get('company_review', {})) for row in watch}
+    if schema == EXPERIMENT_SCHEMA:
+        from .industry_shadow import VERSION as INDUSTRY_VERSION
+        from .shadow_rank_depths import RANK_DEPTH_VERSION, frozen_rank_depths
+        report.update(industry_shadow=deepcopy(industry_shadow), trigger_kind=trigger_kind, forced_run=forced_run)
+        report['shadow_rank_depths'] = frozen_rank_depths(report['shadow_analysis']['rankings'])
+        report['rule_versions'].update(shadow_rank_depths=RANK_DEPTH_VERSION, industry_persistence=INDUSTRY_VERSION)
+        report['input_hashes']['industry_shadow'] = digest(industry_shadow)
     validate_brief(report)
     return report
 
@@ -168,7 +181,29 @@ def validate_brief(report: dict) -> None:
             raise ValueError('premarket_shadow_evidence_mismatch')
     elif any(key in report for key in ('shadow_inputs', 'shadow_analysis')):
         raise ValueError('premarket_shadow_version_required')
-    if report['schema_version'] == REVIEW_SCHEMA:
+    if report['schema_version'] == EXPERIMENT_SCHEMA:
+        from .industry_shadow import VERSION as INDUSTRY_VERSION, validate_industry_shadow
+        from .shadow_rank_depths import RANK_DEPTH_VERSION, frozen_rank_depths
+        shadow = report.get('industry_shadow')
+        if (not isinstance(shadow, dict) or report.get('trigger_kind') not in {'scheduled', 'manual'}
+                or type(report.get('forced_run')) is not bool
+                or report['rule_versions'].get('shadow_rank_depths') != RANK_DEPTH_VERSION
+                or report['rule_versions'].get('industry_persistence') != INDUSTRY_VERSION
+                or report['input_hashes'].get('industry_shadow') != digest(shadow)):
+            raise ValueError('premarket_experiment_binding_invalid')
+        if aware(shadow['as_of']) > aware(report['generated_at']):
+            raise ValueError('premarket_industry_evidence_after_generation')
+        if report.get('shadow_rank_depths') != frozen_rank_depths(report['shadow_analysis']['rankings']):
+            raise ValueError('premarket_rank_depth_evidence_mismatch')
+        validate_industry_shadow(shadow, market_day=str(market_day), target_day=str(target),
+                                 selection_id=report['observation_selection_id'], formal_directions=report['directions'])
+    elif ('industry_shadow' in report or 'shadow_rank_depths' in report
+          or {'industry_persistence', 'shadow_rank_depths'} & report.get('rule_versions', {}).keys()):
+        raise ValueError('premarket_experiment_version_required')
+    if report['schema_version'] == REVIEW_SCHEMA or (report['schema_version'] == EXPERIMENT_SCHEMA
+            and ('company_review' in report['rule_versions'] or 'company_review_progress' in report
+                 or any(row.get('company_review', {}).get('review_version') == 'company-review-v2'
+                        for row in report['watch_candidates'] + report.get('excluded_candidates', [])))):
         from .announcement_review import company_progress, validate_review, VERSION as COMPANY_VERSION
         for row in report['watch_candidates'] + report.get('excluded_candidates', []):
             validate_review(row.get('company_review', {}), cutoff=report['news_cutoff_at'], security_id=row['security_id'], symbol=row['symbol'])
@@ -177,7 +212,7 @@ def validate_brief(report: dict) -> None:
             raise ValueError('premarket_company_progress_mismatch')
     if report['schema_version']==COVERAGE_SCHEMA or phased and 'research_coverage' in report:
         value=report.get('research_coverage',{})
-        validate_coverage(value)
+        validate_coverage(value, studied=report['screening_audit'] + report['watch_candidates'] + report.get('excluded_candidates', []))
         if value['comparison_scope']=='observed_sample' and report.get('research_status')!='partial':
             raise ValueError('premarket_coverage_status_invalid')
         facts=[d['relative_metrics'] for d in report['directions'] if d.get('kind')=='relative_strength']
@@ -342,6 +377,9 @@ def report_sections(report: dict) -> list:
     if report.get('shadow_analysis'):
         from .shadow_presentation import shadow_sections
         shadow = shadow_sections(report)
+    if report.get('industry_shadow'):
+        from .industry_comparison_view import industry_section
+        shadow.append(industry_section(report['industry_shadow']))
     return [("市场状态与时间" if phased else "市场姿态与时间", overview), *separate,
             ("相对表现观察方向" if observation else "重点方向", directions),
             ("观察名单与风险" if observation else "关注股票与风险", stocks),

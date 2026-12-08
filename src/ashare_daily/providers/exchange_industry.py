@@ -10,6 +10,8 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 from datetime import date, datetime
 import hashlib
+from html.parser import HTMLParser
+from http import HTTPStatus
 import json
 from pathlib import Path
 import re
@@ -18,7 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 from ..operations.backup import _io
 from ..operations.paths import resolve_archived_path
 from ..universe import SHANGHAI, BOARD_EXCHANGE, _json
-from .exchange_universe import SSE_ENDPOINT, SZSE_ENDPOINT, sse_page, szse_page
+from .exchange_universe import SSE_ENDPOINT, SSE_METADATA_ENDPOINT, SZSE_ENDPOINT, sse_page, szse_page
 
 
 TAXONOMY = "exchange_industry_section_v1"
@@ -56,7 +58,7 @@ def _strict_json(raw):
     return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=pairs, parse_constant=constant)
 
 
-def _read(root, locator):
+def _read_bytes(root, locator):
     if not isinstance(locator, str) or not locator:
         raise ValueError("exchange_source_locator_missing")
     path = resolve_archived_path(locator, anchor=root).resolve()
@@ -70,7 +72,12 @@ def _read(root, locator):
     if _io(path).stat().st_size > 32_000_000:
         raise ValueError("exchange_source_file_too_large")
     raw = _io(path).read_bytes()
-    return _strict_json(raw), {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
+    return raw, {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _read(root, locator):
+    raw, ref = _read_bytes(root, locator)
+    return _strict_json(raw), ref
 
 
 def _date_stamp(value):
@@ -78,6 +85,123 @@ def _date_stamp(value):
     if stamp.utcoffset() is None or stamp > datetime.now(SHANGHAI):
         raise ValueError("exchange_source_observation_time_invalid")
     return stamp
+
+
+class _GatewayErrorPage(HTMLParser):
+    """Recognize the exchange's ordinary gateway page without executing its markup."""
+    def __init__(self):
+        super().__init__()
+        self.nodes = []
+        self.tags = set()
+        self.in_style = False
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.add(tag)
+        if tag == 'style':
+            self.in_style = True
+
+    def handle_endtag(self, tag):
+        if tag == 'style':
+            self.in_style = False
+
+    def handle_data(self, data):
+        if data.strip() and not self.in_style:
+            self.nodes.append(' '.join(data.split()))
+
+
+def _recognized_server_error(http, raw):
+    if http not in {500, 502, 503, 504} or len(raw) > 64_000:
+        return False
+    text = raw.decode('utf-8', errors='replace').strip()
+    phrase = HTTPStatus(http).phrase.casefold()
+    if text.casefold() in {phrase, f'{http} {phrase}'}:
+        return True
+    if http != 502 or not text.startswith('<'):
+        return False
+    page = _GatewayErrorPage()
+    page.feed(text)
+    page.close()
+    # The two captured gateway errors have different request IDs. Any other
+    # visible message, interactive form or status template stays unavailable.
+    return (page.tags == {'a', 'body', 'div', 'h1', 'h3', 'head', 'html', 'meta', 'style', 'title'}
+            and page.nodes[:-1] == ['502', '502', 'Bad Gateway', '因上游服务响应无效,或者请求非法,您的请求未能完成。', '返回']
+            and re.fullmatch(r'Request ID: [A-Za-z0-9_.:-]{1,128}', page.nodes[-1]) is not None)
+
+
+def _isolated_detail_failure(response, raw):
+    status, http = response.get("status"), response.get("http_status")
+    if status == "network_error":
+        return http is None and not raw
+    if status == "http_error" and type(http) is int:
+        return _recognized_server_error(http, raw)
+    if (status != "schema_error" or http != 200
+            or str(response.get("content_type")).split(";", 1)[0].strip().lower() != "application/json"):
+        return False
+    # The exchange sometimes returns its explicit system exception wrapped in
+    # parentheses. It is a failed detail, never metadata or an access grant.
+    body = raw.strip()
+    if not body.startswith(b"(") or not body.endswith(b")") or len(body) > 4096:
+        return False
+    value = _strict_json(body[1:-1])
+    return (isinstance(value, dict) and set(value) <= {"success", "errorType", "error", "jsonCallBack"}
+            and isinstance(value.get("jsonCallBack", ""), str) and value.get("success") == "false"
+            and value.get("errorType") == "ExceptionInterceptor"
+            and value.get("error") == "System Error, Please try again later...")
+
+
+def _validate_detail_receipts(root, universe, unclassified, found, refs):
+    """Bind each isolated listing to the actual, failed, same-day detail request."""
+    directories = {Path(found[("SSE", row["code"])]["page"]["path"]).parent for row in unclassified}
+    if len(directories) != 1:
+        raise ValueError("industry_star_detail_source_directory_conflict")
+    directory, = directories
+    run = directory.parent.parent
+    summary, summary_ref = _read(root, str(run / "result.json"))
+    if (not isinstance(summary, dict)
+            or any(summary.get(k) != universe.get(k) for k in ("snapshot_id", "content_hash", "scope", "requested_date"))
+            or resolve_archived_path(summary["snapshot_path"], anchor=root).resolve() != run / "snapshot.json"):
+        raise ValueError("industry_star_detail_snapshot_binding_invalid")
+    refs[summary_ref["path"]] = summary_ref
+    requests = summary.get("source_requests")
+    if not isinstance(requests, list) or any(not isinstance(r, dict) or not isinstance(r.get("params", {}), dict) for r in requests):
+        raise ValueError("industry_star_detail_request_registry_invalid")
+    observed = _date_stamp(universe["observed_at"])
+    for row in unclassified:
+        code = row["code"]
+        params = {"isPagination": "false", "sqlId": "COMMON_SSE_CP_GPJCTPZ_GPLB_GPGK_GSGK_C", "COMPANY_CODE": code}
+        matches = [item for item in requests if item.get("params", {}).get("COMPANY_CODE") == code]
+        if len(matches) != 1:
+            raise ValueError("industry_star_detail_receipt_missing_or_duplicate")
+        final, = matches
+        attempts = final.get("attempts")
+        prior = final.get("prior_attempts", [])
+        if type(attempts) is not int or not 1 <= attempts <= 2 or not isinstance(prior, list) or len(prior) != attempts - 1:
+            raise ValueError("industry_star_detail_attempts_invalid")
+        for number, item in enumerate([*prior, final], 1):
+            path = resolve_archived_path(item["response_path"], anchor=root).resolve()
+            if path.parent != directory or not re.fullmatch(r"[0-9]{5}-sse-star-type-" + code + r"\.json", path.name):
+                raise ValueError("industry_star_detail_response_path_invalid")
+            response, ref = _read(root, str(path))
+            excluded = {"body", "prior_attempts"} if number < attempts else {"body"}
+            if (item != {k: v for k, v in response.items() if k not in excluded} or response.get("attempts") != number
+                    or response.get("params") != params or response.get("ok") is not False
+                    or response.get("target_date") != universe["requested_date"]
+                    or response.get("provenance_mode") != ("online" if universe["mode"] == "research" else "offline_test")
+                    or response.get("verification_kind") != ("live_network" if universe["mode"] == "research" else "offline_test")):
+                raise ValueError("industry_star_detail_request_binding_invalid")
+            stamp = _date_stamp(response["fetched_at"])
+            parts = urlsplit(response["url"])
+            if (parts.scheme + "://" + parts.netloc + parts.path != SSE_METADATA_ENDPOINT or parts.fragment
+                    or parse_qs(parts.query, keep_blank_values=True) != {k: [v] for k, v in params.items()}
+                    or stamp > observed or stamp.astimezone(SHANGHAI).date().isoformat() != universe["requested_date"]):
+                raise ValueError("industry_star_detail_request_binding_invalid")
+            raw_path = path.with_suffix(".raw")
+            if resolve_archived_path(response["raw_path"], anchor=root).resolve() != raw_path:
+                raise ValueError("industry_star_detail_raw_path_invalid")
+            raw, raw_ref = _read_bytes(root, str(raw_path))
+            if raw_ref["sha256"] != response.get("raw_sha256") or not _isolated_detail_failure(response, raw):
+                raise ValueError("industry_star_detail_failure_unverified")
+            refs[ref["path"]], refs[raw_ref["path"]] = ref, raw_ref
 
 
 def _mapping_rows():
@@ -226,7 +350,8 @@ def _validate_source_pages(root, universe, file_refs):
                 identity_key = (exchange, code)
                 if identity_key in found:
                     raise ValueError("exchange_source_duplicate_security")
-                found[identity_key] = {"raw": raw, "page": ref, "source_business_date": boundary.get("source_as_of_date"),
+                found[identity_key] = {"raw": raw, "page": ref, "raw_sha256": raw_ref["sha256"],
+                    "source_business_date": boundary.get("source_as_of_date"),
                     "observed_at": response["fetched_at"], "dataset": key[1]}
         if total != expected_records or group_pages[-1].get("terminal") is not True:
             raise ValueError("exchange_source_terminal_reconciliation_failed")
@@ -241,10 +366,11 @@ def exchange_industry_snapshot(root, universe, *, allow_partial=False):
     mode = universe.get("mode") if isinstance(universe, dict) else None
     mapping = _mapping_rows()
     refs, issues, grouped, sources, enums = {}, [], defaultdict(list), [], []
+    unclassified = []
     try:
         if allow_partial:
             from ..universe_coverage import assess_universe_coverage
-            assess_universe_coverage(universe)
+            unclassified = assess_universe_coverage(universe).get('unclassified_members', [])
         if (mode not in {"research", "offline_test"} or universe.get("scope") != "sse_szse_a"
                 or not allow_partial and (universe.get("universe_verified") is not True
                     or universe.get("collection_ready") is not True or universe.get("blockers"))):
@@ -257,23 +383,31 @@ def exchange_industry_snapshot(root, universe, *, allow_partial=False):
         _date_stamp(universe.get("observed_at"))
         found, sources, enums = _validate_source_pages(root, universe, refs)
         seen, security_ids = set(), set()
+        unclassified_ids = {row['security_id'] for row in unclassified}
         for member in universe.get("members", []):
-            key = (member.get("exchange"), member.get("code"))
+            unknown = member.get('security_id') in unclassified_ids
+            key = ('SSE' if unknown else member.get("exchange"), member.get("code"))
             if key in seen or key not in found:
                 raise ValueError("industry_universe_member_missing_or_duplicate")
             seen.add(key)
             if not isinstance(member.get("security_id"), str) or not member["security_id"] or member["security_id"] in security_ids:
                 raise ValueError("industry_security_id_missing_or_conflicting")
             security_ids.add(member["security_id"])
-            if (member.get("metadata_verified") is not True or member.get("metadata_issues")
-                    or BOARD_EXCHANGE.get(member.get("board")) != key[0]
-                    or not re.fullmatch(r"[0-9]{6}", key[1] or "")):
-                raise ValueError("industry_security_identity_metadata_unverified")
             source = found[key]
             raw = source["raw"]
             snapshot_raw = member.get("raw", {}).get("listing") if key[0] == "SSE" else member.get("raw")
             if raw != snapshot_raw:
                 raise ValueError("industry_member_raw_source_conflict")
+            if unknown:
+                if source["dataset"] != "star" or source["raw_sha256"] != member["evidence_id"]:
+                    raise ValueError("industry_unclassified_star_page_binding_invalid")
+                # This listing accounts for exactly one raw row. Its unconfirmed
+                # share class must never contribute an industry/price observation.
+                continue
+            if (member.get("metadata_verified") is not True or member.get("metadata_issues")
+                    or BOARD_EXCHANGE.get(member.get("board")) != key[0]
+                    or not re.fullmatch(r"[0-9]{6}", key[1] or "")):
+                raise ValueError("industry_security_identity_metadata_unverified")
             if key[0] == "SSE":
                 section, label = raw.get("CSRC_CODE"), raw.get("CSRC_CODE_DESC")
                 expected = SECTION_LABELS.get(section, (None, None))[0]
@@ -297,6 +431,8 @@ def exchange_industry_snapshot(root, universe, *, allow_partial=False):
                 "source_evidence_path": source["page"]["path"], "source_record": deepcopy(raw), "issues": []})
         if seen != set(found):
             raise ValueError("industry_universe_omits_source_members")
+        if unclassified:
+            _validate_detail_receipts(root, universe, unclassified, found, refs)
     except (ValueError, TypeError, KeyError, OSError) as exc:
         issues.append(str(exc))
     complete = not issues
@@ -311,6 +447,9 @@ def exchange_industry_snapshot(root, universe, *, allow_partial=False):
         "issues": sorted(set(issues)), "evidence": [], "file_refs": list(refs.values()),
         "boundary_basis": "original_universe_hash_and_each_exchange_source_page_boundary_revalidated",
         "new_network_requests": 0, "source_price_data": False}
+    if complete and unclassified:
+        common["unclassified_members"] = unclassified
+        common["boundary_basis"] = "complete_exchange_lists_with_unclassified_star_share_classes_excluded"
     catalog_rows, memberships = [], {}
     for mapped in mapping:
         code, name = mapped["code"], mapped["name"]
@@ -319,12 +458,14 @@ def exchange_industry_snapshot(root, universe, *, allow_partial=False):
         catalog_rows.append({"sector_id": sector_id, "provider_id": code, "name": name,
             "taxonomy": TAXONOMY, "kind": "industry", "mapping": mapped, "source_change_pct": None,
             "source_amount_cny": None, "date_verified": False, "source_business_date": None,
-            "displayed_count": len(rows), "count_basis": "partition_of_source_boundary_verified_universe"})
+            "displayed_count": len(rows), "count_basis": "verified_classified_source_members" if unclassified else
+            "partition_of_source_boundary_verified_universe"})
         memberships[sector_id] = {**deepcopy(common), "operation": "members", "sector_id": sector_id,
             "rows": rows, "displayed_count": len(rows), "count_discrepancy": None,
             "zero_members": not rows, "raw_type_counts": dict(Counter(r["security_type"] for r in rows))}
     return {"catalog": {**common, "operation": "catalog", "rows": catalog_rows, "normalization_mapping": mapping,
-        "source_enumeration_evidence": enums, "raw_discovered_members": sum(len(v) for v in grouped.values()),
+        "source_enumeration_evidence": enums, "raw_discovered_members": sum(len(v) for v in grouped.values())
+        + (len(unclassified) if complete else 0),
         "source_member_type_counts": dict(Counter(r["security_type"] for values in grouped.values() for r in values)),
         "unmapped_count": len(universe.get("members", []))-sum(len(v) for v in grouped.values())},
         "memberships": memberships}

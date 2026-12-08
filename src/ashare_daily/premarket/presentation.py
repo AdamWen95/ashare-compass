@@ -170,6 +170,9 @@ def render_body(report):
     if report.get('shadow_analysis'):
         from .shadow_presentation import shadow_panel
         body += shadow_panel(report)
+    if report.get('industry_shadow'):
+        from .industry_comparison_view import industry_panel
+        body += industry_panel(report['industry_shadow'])
     body+='<div class="pmr-support">'
     for id_,label,count,content in [('pmr-news','隔夜重要变化与出处',f'{len(report["overnight_events"])}条记录',news_details(report)),
         ('pmr-audit','完整筛选明细',f'{len(report.get("screening_audit",[]))}只筛选',audit_details(report)),

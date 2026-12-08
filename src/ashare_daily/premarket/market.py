@@ -41,17 +41,26 @@ def _benchmark(packet: dict, market_date: str) -> dict:
             "amount_scope": "sse_composite_index", "market_as_of_date": market_date}
 
 
-def market_snapshot(*, universe: dict, quotes: list[dict], benchmark: dict, market_date: str) -> dict:
+def market_snapshot(*, universe: dict, quotes: list[dict], benchmark: dict, market_date: str,
+                    research_coverage: dict | None = None) -> dict:
     """Do not infer whole-market breadth from the selected industry subset."""
     all_members = universe.get("members", [])
     # Discovery retains identified exclusions (for example CDRs) for audit.
     # The breadth denominator follows the verified ordinary-A count, while
     # unknown or unverified types still block a whole-market conclusion.
+    unclassified = set()
+    if (research_coverage and research_coverage.get('unclassified_members')
+            and research_coverage.get('universe_snapshot_id') == universe.get('snapshot_id')):
+        unclassified = {(row['security_id'], row['code']) for row in research_coverage['unclassified_members']}
     members = [m for m in all_members if not (m.get("metadata_verified") is True
-        and m.get("exchange") in {"SSE", "SZSE"} and m.get("security_type") in KNOWN_OTHER_TYPES)]
+        and m.get("exchange") in {"SSE", "SZSE"} and m.get("security_type") in KNOWN_OTHER_TYPES)
+        and not (m.get('discovery_classification') == 'metadata_unknown'
+                 and (m.get('security_id'), m.get('code')) in unclassified)]
     issues, changes, halted, missing = [], [], [], []
     if universe.get("structural_verified") is not True:
         issues.append("universe_unverified")
+    if unclassified:
+        issues.append('unclassified_share_class')
     identities = [m.get("security_id") for m in all_members]
     if (None in identities or len(identities) != len(set(identities))
             or universe.get("ordinary_a_count") != len(members) or not members

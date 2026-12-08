@@ -250,6 +250,8 @@ def collect_inputs(root, config, target, evidence_directory, *, max_seconds, sou
                   cutoff_at=stamp.isoformat(), now=stamp)
         universe = _read_snapshot(root, {"scope": config["market_scope"]}, universe_day, universe_config,
             **({'allow_partial': True} if allow_partial else {}))
+    if allow_partial and universe.get("unknown_metadata_count") and config["taxonomy"] != "exchange_industry_section_v1":
+        raise ValueError("unclassified_requires_exchange_lists")
     calendar = _cached_calendar(root, [config["calendar_cache"], universe_config.calendar_cache], target)
     if not calendar.get("calendar_verified") or calendar.get("calendar", {}).get(target) is not True:
         raise ValueError("calendar_unverified_no_weekday_fallback")

@@ -124,3 +124,8 @@ def scan_briefs(output_root: Path, *, now) -> tuple[list, list]:
                 problems.append({"report_id": directory.name, "problem": "archive_validation_failed"})
     reports.sort(key=lambda a: (a["report"]["report_date"], a["report"]["published_at"]), reverse=True)
     return reports, problems
+
+
+def read_published_report(output_root: Path, directory: Path) -> dict:
+    """Read the exact committed edition, including its actual publication time."""
+    return _read(Path(output_root).absolute(), Path(directory).absolute())['report']

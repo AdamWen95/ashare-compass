@@ -131,7 +131,7 @@ def test_html_and_markdown_preserve_waiting_conditions_and_escape_values():
     assert '观察形态与分类评分（试运行）' in [name for name, _ in report_sections(report)]
 
 
-def test_existing_daily_job_publishes_v6_and_records_local_followup_without_extra_calls(tmp_path):
+def test_daily_job_retains_stock_shadow_and_records_local_followup_without_extra_calls(tmp_path):
     from test_premarket_daily import Services, Clock, setup, invoke
     from ashare_daily.premarket.archive import scan_briefs
     class ShadowServices(Services):
@@ -147,7 +147,7 @@ def test_existing_daily_job_publishes_v6_and_records_local_followup_without_extr
     assert result['shadow_followup']['status'] == 'insufficient_evidence'
     assert services.calls == ['market', 'news', 'interpret']
     reports, errors = scan_briefs(tmp_path/'outputs', now=clock.now())
-    assert not errors and reports[0]['report']['schema_version'] == 'premarket-brief-v6'
+    assert not errors and reports[0]['report']['schema_version'] == 'premarket-brief-v8'
     assert len(reports[0]['report']['watch_candidates']) == 5
 
 
