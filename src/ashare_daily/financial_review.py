@@ -165,16 +165,20 @@ def _cache_read(path, *, operation, symbol, year, quarter, now, allow_stale=Fals
     return data
 
 
-def _risk_flags(profit, cash):
-    flags = []
-    if profit:
-        if _number(profit["netProfit"]) is not None and _number(profit["netProfit"]) < 0:
-            flags.append(NEGATIVE_PROFIT)
-        if _number(profit["epsTTM"]) is not None and _number(profit["epsTTM"]) < 0:
-            flags.append(NEGATIVE_EPS)
-    if cash and _number(cash["CFOToNP"]) is not None and _number(cash["CFOToNP"]) < 0:
-        flags.append(NEGATIVE_CASH_RATIO)
-    return flags
+def financial_risk_evidence(profit, cash_flow):
+    """Check just the three signed values used by the risk rules, independent of table availability."""
+    flags, missing = [], []
+    for row, field, warning in (
+        (profit, "netProfit", NEGATIVE_PROFIT),
+        (profit, "epsTTM", NEGATIVE_EPS),
+        (cash_flow, "CFOToNP", NEGATIVE_CASH_RATIO),
+    ):
+        value = _number(row.get(field, "")) if isinstance(row, dict) else None
+        if value is None:
+            missing.append(field)
+        elif value < 0:
+            flags.append(warning)
+    return flags, missing
 
 
 def collect_financial_review(*, candidates, target_date, cutoff_at, output_directory, cache_directory,
@@ -294,7 +298,7 @@ def collect_financial_review(*, candidates, target_date, cutoff_at, output_direc
             record["gaps"].append("财务数据源发生错误或超时，本轮停止该源的后续网络请求。")
         record["gaps"].append("公司公告、主营业务及财务原文仍待核查。")
         record["gaps"] = list(dict.fromkeys(record["gaps"]))
-        record["risk_flags"] = _risk_flags(record["profit"], record["cash_flow"])
+        record["risk_flags"], _ = financial_risk_evidence(record["profit"], record["cash_flow"])
         records.append(record)
     status = "empty" if not records else "available" if all(r["status"] == "available" for r in records) else "partial" if any(r["status"] != "unavailable" for r in records) else "unavailable"
     packet = _seal({"schema_version": "financial-review-v1", "target_date": target_date, "cutoff_at": cutoff.isoformat(),
@@ -369,7 +373,8 @@ def _validate_financial_review(packet, *, candidates, target_date, cutoff_at=Non
         if len(set(quarters)) > 1:
             raise ValueError("financial review mixes reporting periods")
         expected_status = "available" if len(quarters) == 2 else "partial" if quarters else "unavailable"
-        if record.get("status") != expected_status or record.get("risk_flags") != _risk_flags(record.get("profit"), record.get("cash_flow")):
+        flags, _ = financial_risk_evidence(record.get("profit"), record.get("cash_flow"))
+        if record.get("status") != expected_status or record.get("risk_flags") != flags:
             raise ValueError("financial review status/risk derivation mismatch")
         if not isinstance(record.get("gaps"), list) or len(record["gaps"]) > 20 or any(not isinstance(gap, str) or not 1 <= len(gap) <= 1000 for gap in record["gaps"]):
             raise ValueError("financial review gaps malformed")

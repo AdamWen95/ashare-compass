@@ -1,4 +1,5 @@
 """Frozen, paired forward price descriptions. No trading simulation or promotion."""
+from collections import defaultdict
 from datetime import date, datetime, time
 from decimal import Decimal
 
@@ -111,8 +112,11 @@ def _price_path(identity, dates, windows):
         drawdown = min(drawdown, (p/peak-1)*100)
     return {'status': 'observed', 'change_pct': str(changes[-1]),
         'worst_close_change_pct': str(min(changes)), 'max_close_drawdown_pct': str(drawdown),
-        'source_hash': source_hash, 'input_cutoff_at': source.get('input_cutoff_at', source['observed_at']),
-        'observation_hash': source.get('observation_hash'), 'observation_cutoff_at': latest.isoformat(),
+        'source_hash': source_hash, 'input_cutoff_at': source.get('input_cutoff_at'),
+        'observation_hash': source.get('observation_hash'),
+        'observation_cutoff_at': None if source.get('published_source_id') else latest.isoformat(),
+        'available_at': latest.isoformat(),
+        'published_source_id': source.get('published_source_id'),
         'adjustment_version': version}
 
 
@@ -163,9 +167,10 @@ def _observe(report, windows, stamp, verified):
         target = days[horizon-1] if len(days) >= horizon else None
         path_dates = [anchor, *days[:horizon]]
         matured = target is not None and session_time(target, 15) <= stamp
+        waiting = 'calendar_incomplete' if verified is not None and not target else pending_status
         for identity in sorted(identities):
             row = {'security_id': identity, 'horizon': horizon, 'anchor_date': anchor, 'target_date': target,
-                'status': blocked or ('not_matured' if target and not matured else pending_status),
+                'status': blocked or ('not_matured' if target and not matured else waiting),
                 'change_pct': None, 'worst_close_change_pct': None, 'max_close_drawdown_pct': None,
                 'industry_relative_status': 'unavailable_no_independent_sector_series',
                 'industry_excess_pct': None}
@@ -187,12 +192,20 @@ def compare_shadow_reports(reports, windows, *, as_of, verified_calendar=None, o
     verified = _verified_sessions(verified_calendar)
     anchors, excluded, seen = [], [], set()
     inspected = [_observe(report, windows, stamp, verified) for report in reports]
+    registered = defaultdict(set)
+    for row in inspected:
+        if row['sample_basis'] == 'prospective' and not row['excluded_reason']:
+            registered[row['anchor_date']].add(row['report_id'] or row['report_hash'])
     # A holiday edition aimed at the next session must not displace its natural
     # session-day edition. Inside the same study retain the first publication.
     for result in sorted(inspected, key=lambda r: (r['anchor_date'], r['sample_basis'] != 'prospective', not r['on_target_session'],
                                                     aware(r['published_at']) if r['published_at'] else stamp, r['report_hash'])):
         key = result['anchor_date']
-        reason = result['excluded_reason'] or ('duplicate_target_session' if key in seen else None)
+        reason = result['excluded_reason']
+        if not reason and len(registered[key]) > 1:
+            reason = 'conflicting_editions'
+        if not reason and key in seen:
+            reason = 'duplicate_target_session'
         if reason:
             excluded.append({'report_id': result['report_id'], 'anchor_date': key,
                              'sample_basis': result['sample_basis'], 'reason': reason})

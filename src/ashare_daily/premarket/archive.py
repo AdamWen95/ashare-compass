@@ -25,6 +25,29 @@ def _hash(body):
     return hashlib.sha256(body).hexdigest()
 
 
+def _json_object(body, error):
+    try:
+        value = json.loads(body)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(error) from exc
+    if not isinstance(value, dict):
+        raise ValueError(error)
+    return value
+
+
+def _validate_watermark(report):
+    # A partial edition may carry forward an earlier success or have none.
+    # The next job consumes this field directly when forming its news window.
+    value = report.get("news_successful_cutoff_at")
+    if value is not None:
+        try:
+            if isinstance(value, str) and aware(value) <= aware(report["news_cutoff_at"]):
+                return
+        except (ValueError, OverflowError) as exc:
+            raise ValueError("premarket_archive_watermark_invalid") from exc
+        raise ValueError("premarket_archive_watermark_invalid")
+
+
 def _safe(path: Path, root: Path):
     if not path.is_relative_to(root):
         raise ValueError("premarket_archive_outside_root")
@@ -38,6 +61,7 @@ def _safe(path: Path, root: Path):
 def publish_brief(project: Path, report: dict, *, now) -> dict:
     report, now = deepcopy(report), aware(now)
     validate_brief(report)
+    _validate_watermark(report)
     if now < aware(report["generated_at"]):
         raise ValueError("premarket_generation_in_future")
     output = Path(project).absolute() / "outputs"
@@ -79,19 +103,35 @@ def _read(root: Path, directory: Path, *, draft=False) -> dict:
         _safe(path, root)
         if not path.is_file() or path.stat().st_size > limit:
             raise ValueError("premarket_archive_file_invalid")
-        return path.read_bytes()
-    manifest = json.loads(read("manifest.json", 100_000))
-    if manifest.get("schema_version") not in READABLE_SCHEMAS or manifest.get("report_id") != directory.name or set(manifest.get("files", {})) != FILES:
+        with path.open("rb") as stream:
+            body = stream.read(limit + 1)
+        if len(body) > limit:
+            raise ValueError("premarket_archive_file_invalid")
+        return body
+    manifest = _json_object(read("manifest.json", 100_000), "premarket_manifest_invalid")
+    if (not isinstance(manifest.get("schema_version"), str) or manifest["schema_version"] not in READABLE_SCHEMAS
+            or manifest.get("report_id") != directory.name
+            or not isinstance(manifest.get("files"), dict) or set(manifest["files"]) != FILES):
         raise ValueError("premarket_manifest_invalid")
     contents = {name: read(name) for name in FILES}
     if any(_hash(body) != manifest["files"][name] for name, body in contents.items()):
         raise ValueError("premarket_artifact_hash_mismatch")
-    report = json.loads(contents["premarket_brief.json"])
+    report = _json_object(contents["premarket_brief.json"], "premarket_archive_report_invalid")
     if report.get("schema_version") != manifest["schema_version"]:
         raise ValueError("premarket_manifest_schema_mismatch")
-    validate_brief(report)
     if report.get("report_id") != directory.name or "brief-" + _hash(encoded({k:v for k,v in report.items() if k != "report_id"}))[:24] != directory.name:
         raise ValueError("premarket_identity_mismatch")
+    # Only normalize malformed archived data. Publishing still runs the domain
+    # validator directly, and unexpected implementation failures stay visible.
+    try:
+        validate_brief(report)
+    except AttributeError as exc:
+        if exc.name not in {"get", "items", "keys", "values"}:
+            raise
+        raise ValueError("premarket_archive_report_invalid") from exc
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("premarket_archive_report_invalid") from exc
+    _validate_watermark(report)
     if draft:
         if directory.parent.name != "drafts" or report["published_at"] is not None:
             raise ValueError("premarket_draft_invalid")

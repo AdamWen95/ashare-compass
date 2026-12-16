@@ -156,18 +156,40 @@ def revalidate_dated_quote_archive(root, packet, universe, target):
 
 
 def read_selection(root, config, selection_id):
+    result, frozen_config, _ = read_selection_packet(root, config, selection_id)
+    return result, frozen_config
+
+
+def read_selection_packet(root, config, selection_id):
+    """Return the exact evidence that passed validation, without reopening mutable paths."""
     directory = selection_directory(root, config, selection_id)
-    result = verify_selection(json.loads((directory / "sector_selection.json").read_text(encoding="utf-8")))
+    if directory.is_symlink() or directory.is_junction():
+        raise ValueError("frozen_selection_directory_link")
+
+    def read_object(name, max_bytes):
+        path = directory / name
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > max_bytes:
+            raise ValueError("frozen_selection_file_invalid")
+        with path.open("rb") as stream:
+            body = stream.read(max_bytes + 1)
+        if len(body) > max_bytes:
+            raise ValueError("frozen_selection_file_invalid")
+        obj = json.loads(body)
+        if not isinstance(obj, dict):
+            raise ValueError("frozen_selection_object_invalid")
+        return obj
+
+    result = verify_selection(read_object("sector_selection.json", 25_000_000))
     if result["selection_id"] != selection_id:
         raise ValueError("selection_directory_identity_mismatch")
     if result.get("mode") != "research":
         raise ValueError("test_selection_rejected")
     if result.get("purpose", "production") != "production" or result.get("production_eligible") is False:
         raise ValueError("production_rejects_engineering_validation")
-    frozen_config = json.loads((directory / "frozen_config.json").read_text(encoding="utf-8"))
+    frozen_config = read_object("frozen_config.json", 1_000_000)
     if result["config_hash"] != digest(frozen_config):
         raise ValueError("frozen_config_hash_mismatch")
-    source = json.loads((directory / "source_inputs.json").read_text(encoding="utf-8"))
+    source = read_object("source_inputs.json", 96 * 1024 * 1024)
     for key in ("catalog", "memberships", "quotes", "calendar"):
         if digest(source[key]) != result["evidence_hashes"][key]:
             raise ValueError("frozen_source_input_hash_mismatch")
@@ -179,7 +201,7 @@ def read_selection(root, config, selection_id):
             or hashlib.sha256(_json(universe_body).encode()).hexdigest() != universe.get("content_hash")):
         raise ValueError("frozen_universe_evidence_hash_mismatch")
     verify_http_evidence(root, [source["catalog"], source["quotes"], *source["memberships"].values()])
-    return result, frozen_config
+    return result, frozen_config, source
 
 
 def archive_selection(root, config, value, membership_rows, source_inputs):

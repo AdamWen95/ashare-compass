@@ -56,6 +56,17 @@ def test_test_selection_cannot_resume_into_research(tmp_path):
         read_selection(tmp_path, config, selection["selection_id"])
 
 
+def test_selection_reader_rejects_non_object_archive_without_following_its_fields(tmp_path):
+    from ashare_daily.sector_pipeline import selection_directory
+    config = {"output_directory": "outputs/sector"}
+    identity = "sector-2026-10-15-" + "a" * 20
+    directory = selection_directory(tmp_path, config, identity)
+    directory.mkdir(parents=True)
+    (directory / "sector_selection.json").write_bytes(b"[]")
+    with pytest.raises(ValueError, match="frozen_selection_object_invalid"):
+        read_selection(tmp_path, config, identity)
+
+
 def test_report_denominator_is_selection_not_universe_and_risk_not_green(tmp_path):
     config, selection, rows, packet = setup(tmp_path)
     selection["universe_count"] = 6000

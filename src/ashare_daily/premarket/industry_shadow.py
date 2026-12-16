@@ -5,6 +5,7 @@ from ..sector_pipeline import load_config
 from ..sector_selection import digest
 from .contracts import EXPERIMENT_SCHEMA, aware
 from .industry_shadow_evidence import natural_edition, read_cross_section, verify_cross_section
+from .quote_sample import VERSION as QUOTE_SAMPLE_VERSION
 from .selection import PARAMETERS
 from .shadow_calendar import sessions
 
@@ -43,13 +44,15 @@ def _gap(day, reason):
     return {'market_as_of_date': day, 'status': 'unavailable', 'issue': reason}
 
 
-def _history_section(project, config, day, edition, archives, as_of):
+def _history_section(project, config, day, edition, archives, as_of, current):
     relevant = [item['report'] for item in archives if item['report'].get('market_as_of_date') == day
                 and item['report'].get('target_session_date') == edition
                 and natural_edition(item['report'], as_of, allow_legacy_source=True)]
     if not relevant:
         return _gap(day, 'missing_session')
-    ids = {r.get('observation_selection_id') for r in relevant}
+    # Align with the follow-up's unique scheduled edition per target session.
+    # Two reports can share selection inputs but freeze different availability.
+    ids = {(r['report_id'], r.get('observation_selection_id')) for r in relevant}
     if len(ids) != 1:
         return _gap(day, 'conflicting_snapshots')
     report = min(relevant, key=lambda r: (aware(r['published_at']), r['report_id']))
@@ -69,9 +72,26 @@ def _history_section(project, config, day, edition, archives, as_of):
                 return _gap(day, previous['groups']['1d']['issues'][0])
         else:
             section = read_cross_section(project, config, selection_id, day, published)
-        return _evidence(day, section, report_id=report['report_id'])
+        evidence = _evidence(day, section, report_id=report['report_id'])
     except (ValueError, TypeError, KeyError) as error:
         return _gap(day, str(error) if str(error) in ISSUE_LABELS else 'invalid_snapshot')
+    # A method transition can be bridged for a new signal only. Retain the
+    # published ranks and hashes separately from the explicitly dated replay.
+    if (current and current['method'].get('quote_sample_version') == QUOTE_SAMPLE_VERSION
+            and 'quote_sample_version' not in section['method']
+            and {**section['method'], 'quote_sample_version': QUOTE_SAMPLE_VERSION} == current['method']):
+        try:
+            projected = read_cross_section(project, config, selection_id, day, published, projection_source=section)
+            if projected['method_hash'] == current['method_hash']:
+                evidence['sample_projection'] = {
+                    **_evidence(day, projected, report_id=report['report_id']),
+                    'quote_sample_version': QUOTE_SAMPLE_VERSION, 'projected_at': as_of.isoformat(),
+                    'source_published_at': published.isoformat(),
+                    'source_cross_section_hash': section['content_hash'], 'source_selection_hash': section['selection_hash']}
+        except (ValueError, TypeError, KeyError, OSError, RuntimeError):
+            # Keep the validated older method so _groups records incomparable_method.
+            evidence['projection_issue'] = 'incomparable_method'
+    return evidence
 
 
 def _groups(dates, evidence, section):
@@ -79,13 +99,16 @@ def _groups(dates, evidence, section):
     result = {}
     for width in (1, 2, 3):
         days = dates[-width:]
-        items = [by_day[day] for day in days]
+        items = [by_day[day].get('sample_projection', by_day[day]) for day in days]
         blockers = {item['issue'] for item in items if item['status'] != 'verified'}
         if len(days) < width:
             blockers.add('calendar_incomplete')
         if len({item['method_hash'] for item in items if item['status'] == 'verified'}) > 1:
             blockers.add('incomparable_method')
         group = {'status': 'unavailable', 'sessions': days, 'issues': sorted(blockers), 'directions': []}
+        projected = [day for day in days if 'sample_projection' in by_day[day]]
+        if projected:
+            group['projected_sessions'] = projected
         result[str(width)+'d'] = group
         if blockers:
             continue
@@ -140,8 +163,6 @@ def build_industry_shadow(project, sector_config_path, schedule, prepared, archi
     dates = opened[max(0, index-2):index+1]
     result = _envelope(schedule, selection_id, stamp)
     config = load_config(project, sector_config_path)
-    history = [_history_section(project, config, old, following, archives, stamp)
-               for old, following in zip(dates, dates[1:])]
     current = None
     try:
         if prepared.get('selection_id', selection_id) != selection_id:
@@ -160,6 +181,8 @@ def build_industry_shadow(project, sector_config_path, schedule, prepared, archi
         current = section
     except (KeyError, ValueError, TypeError) as error:
         inputs = _gap(day, str(error) if str(error) in ISSUE_LABELS else 'invalid_snapshot')
+    history = [_history_section(project, config, old, following, archives, stamp, current)
+               for old, following in zip(dates, dates[1:])]
     evidence = [*history, inputs]
     groups = _groups(dates, evidence, current)
     return {**result, 'status': _status(groups), 'calendar_hash': digest(calendar), 'evidence': evidence,
@@ -190,6 +213,22 @@ def validate_industry_shadow(value, *, market_day, target_day, selection_id, for
     if not 1 <= len(dates) <= 3 or dates != sorted(set(dates)) or dates[-1] != market_day:
         raise ValueError('industry_shadow_evidence_dates_invalid')
     for item in evidence:
+        if 'sample_projection' in item:
+            projected = item['sample_projection']
+            if (not isinstance(projected, dict) or not section or item is evidence[-1]
+                    or item.get('status') != 'verified' or projected.get('status') != 'verified'
+                    or section['method'].get('quote_sample_version') != QUOTE_SAMPLE_VERSION
+                    or projected.get('quote_sample_version') != QUOTE_SAMPLE_VERSION
+                    or projected.get('method_hash') != section['method_hash']
+                    or projected.get('source_cross_section_hash') != item['cross_section_hash']
+                    or projected.get('source_selection_hash') != item['selection_hash']
+                    or aware(projected.get('projected_at')) != stamp
+                    or not aware(item['cutoff_at']) <= aware(projected.get('source_published_at')) <= stamp
+                    or any(projected.get(key) != item[key] for key in
+                           ('market_as_of_date', 'report_id', 'cutoff_at', 'sector_ids'))
+                    or len(projected['ranked_ids']) != len(set(projected['ranked_ids']))
+                    or not set(projected['ranked_ids']) <= set(item['sector_ids'])):
+                raise ValueError('industry_shadow_projection_binding_invalid')
         if item.get('status') == 'verified':
             if aware(item['cutoff_at']) > stamp or len(item['ranked_ids']) != len(set(item['ranked_ids'])):
                 raise ValueError('industry_shadow_evidence_invalid')

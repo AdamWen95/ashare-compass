@@ -118,7 +118,7 @@ def _method_result(group, records, maturity):
     return {**result, 'status': status}
 
 
-def _anchor(report, opened, sources, stamp, calendar_end):
+def _anchor(report, opened, sources, stamp):
     anchor = report['target_session_date']
     shadow = report['industry_shadow']
     start = opened.index(anchor)
@@ -129,7 +129,7 @@ def _anchor(report, opened, sources, stamp, calendar_end):
         target = path[-1] if len(path) == horizon+1 else None
         maturity = None
         if not target:
-            maturity = 'not_matured' if calendar_end >= stamp.date().isoformat() else 'calendar_incomplete'
+            maturity = 'calendar_incomplete'
         elif session_time(target, 15) > stamp:
             maturity = 'not_matured'
         records = {} if maturity else {
@@ -176,7 +176,7 @@ def compare_industry_reports(archives, *, calendar, as_of):
     stamp = aware(as_of)
     opened = sessions(calendar)
     reports, sources, excluded = _archive_inputs(archives, opened, stamp)
-    anchors = [_anchor(report, opened, sources, stamp, max(calendar)) for report in reports]
+    anchors = [_anchor(report, opened, sources, stamp) for report in reports]
     comparisons = _paired(anchors)
     provenance = {}
     for day, item in sorted(sources.items()):

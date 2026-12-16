@@ -1,6 +1,7 @@
 """Single morning job: bounded phases, preserved attempts, actual publication."""
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime
 import hashlib
 import json
@@ -52,15 +53,36 @@ def load_policy(project, config):
     return policy
 
 
-def _reserved_for(project, run_ids):
-    database = project / "data/operations/runtime.sqlite3"
-    if not database.is_file() or not run_ids:
+def _same_edition(run, schedule):
+    if run.get("workflow_version") != "premarket-daily-v1":
         return False
-    # Read only; an uncertain previous request is never refunded or reissued.
-    with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as db:
+    # Older records can lack the edition date. A holiday and the following
+    # trading day share a target session but are distinct morning editions.
+    day = run.get("report_date") or aware(run["started_at"]).date().isoformat()
+    target = run.get("target_session_date") or run.get("target_trade_date")
+    return day == schedule["report_date"] and target == schedule["target_session_date"]
+
+
+def _model_recovery_guard(project, previous, schedule, identity):
+    attempts = [run for run in previous if run.get("status") in ("running", "failed", "interrupted")
+                and (run.get("task_identity") == identity or _same_edition(run, schedule))]
+    database = project / "data/operations/runtime.sqlite3"
+    if not attempts or not database.is_file():
+        return None
+    # Exact retries keep the original no-reissue rule. A release changes the
+    # identity, but cannot establish that an earlier request never reached the provider.
+    guard = None
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='m4_model_reservations'").fetchone():
-            return False
-        return any(db.execute("SELECT 1 FROM m4_model_reservations WHERE run_id=? LIMIT 1", (key,)).fetchone() for key in run_ids)
+            return None
+        for run in attempts:
+            rows = db.execute("SELECT status FROM m4_model_reservations WHERE run_id=?", (run["run_id"],))
+            for (status,) in rows:
+                if status not in {"ok", "completed", "refused", "truncated", "authentication_error", "rate_limited"}:
+                    return "uncertain_attempt"
+                if run.get("task_identity") == identity:
+                    guard = "same_task_reservation"
+    return guard
 
 
 def run_premarket_daily(*, project, config, config_path, target, cutoff, start, now, dry_run,
@@ -127,10 +149,11 @@ def run_premarket_daily(*, project, config, config_path, target, cutoff, start, 
                 and r.get("status") not in {"reused", "already_running", "dry_run", "not_due", "release_gate_blocked", "missed_window"}]
             if scheduled and len(attempts) >= min(2, config.scheduled_attempts_per_day):
                 return finish("catchup_limit", 2)
-            uncertain = [r["run_id"] for r in previous if r.get("task_identity") == identity
-                         and r.get("status") in {"running", "failed", "interrupted"}]
-            skip_model = skip_model or _reserved_for(project, uncertain)
-            record["model_suppressed_after_uncertain_attempt"] = bool(skip_model and uncertain)
+            guard = None if skip_model else _model_recovery_guard(project, previous, schedule, identity)
+            if guard:
+                record["model_suppression_reason"] = guard
+                skip_model = True
+            record["model_suppressed_after_uncertain_attempt"] = guard == "uncertain_attempt"
             atomic_json(directory / "result.json", record)
             prior = next((a["report"] for a in archives if a["report"]["report_date"] < schedule["report_date"]), None)
             watermarks = [a["report"]["news_successful_cutoff_at"] for a in archives
@@ -210,7 +233,7 @@ def run_premarket_daily(*, project, config, config_path, target, cutoff, start, 
                 clock.sleep(min(1, (aware(schedule["publication_due_at"])-clock.now()).total_seconds()))
             published = publish_brief(project, report, now=clock.now())
             record_followups(project, archives, prepared, directory, published, calendar=calendar,
-                             as_of=clock.now(), record=record)
+                             as_of=clock.now(), record=record, sector_config=config.sector_config)
             return finish("ok" if report["research_status"] == "ready" else "partial",
                 0 if report["research_status"] == "ready" else 1, generation_status="ok", report=published)
     except AlreadyRunning:

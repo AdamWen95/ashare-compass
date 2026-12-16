@@ -14,6 +14,7 @@ from ..sector_selection import (
 )
 from ..universe import KNOWN_OTHER_TYPES
 from .contracts import SHANGHAI
+from .quote_sample import VERSION as QUOTE_SAMPLE_VERSION, observation_sample
 
 
 RULE_VERSION = "premarket-relative-observation-v1"
@@ -236,7 +237,16 @@ def build_observation_selection(strict_selection, packet, *, allow_partial=False
             raise ValueError('premarket_unclassified_exit_identity_conflict')
     from .security_events import excluded_event_ids
     excluded_ids=excluded_event_ids(security_events,members)
-    quotes, baseline, market_mean, market_advancing = _market_quotes(strict_selection, packet, members, allow_partial=allow_partial)
+    # The legacy strict path retains the original comparison. Only the current
+    # premarket coverage workflow requests the versioned quote sample.
+    comparison, sample_packet, new_listings = (observation_sample(strict_selection, packet) if allow_partial
+                                               else (strict_selection, packet, []))
+    no_history = {row['security_id'] for row in new_listings}
+    if no_history & excluded_ids:
+        raise ValueError('premarket_first_listing_exit_conflict')
+    quote_members = {key: member for key, member in members.items() if key not in no_history} if no_history else members
+    quotes, baseline, market_mean, market_advancing = _market_quotes(
+        strict_selection, sample_packet, quote_members, allow_partial=allow_partial)
     blockers = list(strict_selection.get("blockers", []))
     if allow_partial:
         soft = {'universe_unverified','sector_date_or_membership_unverified','incomplete_comparison_cannot_claim_zero'}
@@ -251,15 +261,15 @@ def build_observation_selection(strict_selection, packet, *, allow_partial=False
         blockers.append("relative_market_quotes_incomplete")
     sectors, directions, preselected, pool, eligible_count = [], [], 0, [], 0
     if not blockers:
-        sectors, directions, preselected = _directions(strict_selection, quotes, market_mean, market_advancing)
+        sectors, directions, preselected = _directions(comparison, quotes, market_mean, market_advancing)
         pool, eligible_count = _pool(directions, members, quotes, market_mean, strict_selection["target_date"],
             excluded_ids=excluded_ids)
     else:
-        sectors = deepcopy(strict_selection["sectors"])
+        sectors = deepcopy(comparison["sectors"])
         for sector in sectors:
             sector.update(selected=False, selected_rank=None, pre_rank=None,
                           reasons=["relative_selection_inputs_blocked"])
-    result = deepcopy(strict_selection)
+    result = deepcopy(comparison)
     result.update(rule_version='premarket-relative-observation-v2' if allow_partial else RULE_VERSION,
         parameters=deepcopy(PARAMETERS), observation_only=True,
         basis_selection_id=strict_selection["selection_id"], basis_selection_content_hash=strict_selection["content_hash"],
@@ -275,6 +285,13 @@ def build_observation_selection(strict_selection, packet, *, allow_partial=False
             "qualification_status": "not_evaluated", "full_market_deep_analysis": False})
     if allow_partial:
         sample = coverage['status']=='partial' or baseline['missing_count']>0
+        result['quote_sample_version'] = coverage['quote_sample_version'] = QUOTE_SAMPLE_VERSION
+        coverage.update(no_history_members=new_listings, no_history_count=len(no_history),
+                        quote_eligible_count=len(quote_members))
+        missing_ids = set(baseline['missing_ids'])
+        coverage['zero_activity_ids'] = sorted(row['security_id'] for row in sample_packet['quotes'].get('rows', [])
+            if row.get('security_id') in missing_ids and row.get('trade_date') == strict_selection['target_date']
+            and 'premarket_zero_activity' in row.get('issues', []))
         coverage.update(quote_sample_count=baseline['sample_count'], quote_missing_count=baseline['missing_count'],
             quote_missing_ids=baseline['missing_ids'], halted_count=baseline['halted_count'],
             market_as_of_date=strict_selection['target_date'],

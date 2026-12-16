@@ -24,4 +24,17 @@ STYLE = """<style>
 @media(max-width:450px){.pmr{font-size:13px}.pmr .pmr-hero{padding:16px}.pmr .pmr-metrics{gap:10px}.pmr .pmr-metric strong{font-size:20px}.pmr .pmr-stock>summary{grid-template-columns:minmax(120px,1fr) 1fr 12px}.pmr .pmr-score-column{display:none}.pmr .pmr-stock-name{font-size:15px}.pmr .pmr-focus{display:block}.pmr .pmr-focus span{display:block;margin-top:6px}.pmr .pmr-support>details>summary{font-size:14px;align-items:start;flex-direction:column;gap:4px}.pmr-document{padding:14px}.pmr summary{min-height:44px}}
 @media print{.pmr-document{padding:0;background:white}.report-nav{display:none!important}.pmr details>*{display:block!important}.pmr .pmr-stock{break-inside:avoid}.pmr .pmr-stock>summary{display:grid!important}}
 @media(prefers-reduced-motion:reduce){.pmr .pmr-chevron{transition:none}}
+#pmr-observation-results table {font-variant-numeric:tabular-nums}
+#pmr-observation-results summary {color:var(--accent);font-size:14px;font-weight:600}
+#pmr-observation-results td:first-child {font-weight:600;white-space:nowrap}
+@media(max-width:760px) {
+  #pmr-observation-results table, #pmr-observation-results tbody {display:block}
+  #pmr-observation-results thead {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  #pmr-observation-results tr {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 16px;
+    margin-bottom:10px;padding:12px 14px;background:var(--panel);border:1px solid var(--line);border-radius:10px}
+  #pmr-observation-results td {display:block;min-width:0;padding:0;border:0;font-size:14px}
+  #pmr-observation-results td:first-child, #pmr-observation-results td[data-label="股票表现"] {grid-column:1/-1}
+  #pmr-observation-results td:first-child {border-bottom:1px solid var(--line);padding-bottom:5px;white-space:normal}
+  #pmr-observation-results td:not(:first-child)::before {content:attr(data-label);display:block;color:var(--muted);font-size:12px}
+}
 </style>"""

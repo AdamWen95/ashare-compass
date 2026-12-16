@@ -8,6 +8,7 @@ from statistics import median
 from ..sector_selection import confirmed_full_day_halt, quote_issues, symbol_of
 from ..universe import KNOWN_OTHER_TYPES
 from .contracts import decimal, text_number
+from .quote_sample import LISTING_FIELDS, VERSION as QUOTE_SAMPLE_VERSION, quote_sample
 
 
 def _benchmark(packet: dict, market_date: str) -> dict:
@@ -45,6 +46,33 @@ def market_snapshot(*, universe: dict, quotes: list[dict], benchmark: dict, mark
                     research_coverage: dict | None = None) -> dict:
     """Do not infer whole-market breadth from the selected industry subset."""
     all_members = universe.get("members", [])
+    issues, changes, halted, missing = [], [], [], []
+    inactive = {}
+    no_history = set()
+    # Only new premarket coverage opts in. Unversioned historical inputs retain
+    # their original denominator and never acquire a new sample retroactively.
+    if research_coverage and research_coverage.get('quote_sample_version') == QUOTE_SAMPLE_VERSION:
+        if universe.get('requested_date') != market_date:
+            issues.append('universe_unverified')
+        try:
+            inactive, quotes = quote_sample(universe, quotes, market_date)
+            # A historical universe already has its own membership. Only a
+            # report-day fallback can use that exact sample's listing split.
+            if (research_coverage.get('no_history_members') and universe.get('snapshot_id')
+                    and research_coverage.get('universe_snapshot_id') == universe['snapshot_id']):
+                declared = research_coverage['no_history_members']
+                current = {row['security_id']: row for row in all_members}
+                if (research_coverage.get('market_as_of_date') != market_date or any(
+                        row['security_id'] not in current or row['listing_date'] != universe['requested_date']
+                        or row['listing_date'] <= market_date
+                        or current[row['security_id']].get('discovery_classification') != 'ordinary_a'
+                        or any(row[key] != current[row['security_id']].get(key) for key in LISTING_FIELDS)
+                        for row in declared)):
+                    raise ValueError('premarket_market_listing_binding_invalid')
+                no_history = {row['security_id'] for row in declared}
+        except (ValueError, KeyError, TypeError):
+            issues.append("universe_denominator_invalid")
+            quotes = []  # Keep the independent index while declining contradictory stock evidence.
     # Discovery retains identified exclusions (for example CDRs) for audit.
     # The breadth denominator follows the verified ordinary-A count, while
     # unknown or unverified types still block a whole-market conclusion.
@@ -52,18 +80,18 @@ def market_snapshot(*, universe: dict, quotes: list[dict], benchmark: dict, mark
     if (research_coverage and research_coverage.get('unclassified_members')
             and research_coverage.get('universe_snapshot_id') == universe.get('snapshot_id')):
         unclassified = {(row['security_id'], row['code']) for row in research_coverage['unclassified_members']}
-    members = [m for m in all_members if not (m.get("metadata_verified") is True
+    members = [m for m in all_members if (not inactive or symbol_of(m) not in inactive)
+        and m.get('security_id') not in no_history and not (m.get("metadata_verified") is True
         and m.get("exchange") in {"SSE", "SZSE"} and m.get("security_type") in KNOWN_OTHER_TYPES)
         and not (m.get('discovery_classification') == 'metadata_unknown'
                  and (m.get('security_id'), m.get('code')) in unclassified)]
-    issues, changes, halted, missing = [], [], [], []
     if universe.get("structural_verified") is not True:
         issues.append("universe_unverified")
     if unclassified:
         issues.append('unclassified_share_class')
     identities = [m.get("security_id") for m in all_members]
     if (None in identities or len(identities) != len(set(identities))
-            or universe.get("ordinary_a_count") != len(members) or not members
+            or universe.get("ordinary_a_count") != len(members) + len(no_history) or not members
             or any(m.get("metadata_verified") is not True or m.get("security_type") != "ordinary_a"
                    or m.get("exchange") not in {"SSE", "SZSE"} for m in members)):
         issues.append("universe_denominator_invalid")

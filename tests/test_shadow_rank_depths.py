@@ -167,6 +167,21 @@ def test_historical_intraday_rebuild_cannot_supply_an_opening_edition():
     assert study['excluded_reports'][0]['reason'] == 'historical_run'
 
 
+def test_two_different_registered_natural_editions_are_conflicting_even_if_the_price_rank_matches():
+    from ashare_daily.premarket.industry_shadow import unavailable_industry_shadow
+    current = publication()
+    current['report_id'] = 'brief-first'
+    industry = unavailable_industry_shadow(current, current['observation_selection_id'], 'missing_history',
+                                          as_of=current['generated_at'])
+    current['industry_shadow'] = industry
+    current['rule_versions']['industry_persistence'] = industry['version']
+    current['input_hashes']['industry_shadow'] = digest(industry)
+    other = {**current, 'report_id': 'brief-second', 'run_id': 'another-run'}
+    study = compare_shadow_reports([current, other], [], as_of='2026-10-12')
+    assert study['anchors'] == []
+    assert [x['reason'] for x in study['excluded_reports']] == ['conflicting_editions'] * 2
+
+
 @pytest.mark.parametrize('change, reason', [
     ({'forced_run': True}, 'forced_run'), ({'historical_run': True}, 'historical_run'),
     ({'trigger_kind': 'manual'}, 'not_scheduled'), ({'is_trading_day': False}, 'not_target_session_edition'),

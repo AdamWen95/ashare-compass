@@ -9,6 +9,7 @@ from ..sector_pipeline import selection_directory
 from ..sector_selection import digest, verify_selection
 from .archive import _safe
 from .contracts import EXPERIMENT_SCHEMA, aware, decimal
+from .quote_sample import VERSION as QUOTE_SAMPLE_VERSION
 from .selection import PARAMETERS, RULE_VERSION
 from .shadow_calendar import session_time
 
@@ -62,7 +63,43 @@ def _industry_row(row):
             'unknown': not membership_known or bool(ids and not stats and not row['comparison_not_applicable'])}
 
 
-def read_cross_section(project, config, selection_id, market_day, as_of):
+def _project_selection(project, config, previous):
+    """Recompute only from the previous publication's frozen, source-bound inputs."""
+    from ..sector_pipeline import read_selection_packet
+    from ..sector_selection import evaluate
+    from .selection import build_observation_selection
+
+    old, frozen_config, source = read_selection_packet(project, config, previous['selection_id'])
+    if (old['content_hash'] != previous['selection_hash'] or old['target_date'] != previous['market_as_of_date']
+            or old['rule_version'] != 'premarket-relative-observation-v2' or 'quote_sample_version' in old
+            or old.get('observation_only') is not True or old.get('selection_verified') is not True
+            or old['evidence_hashes'] != previous['source_hashes']
+            or old['universe_content_hash'] != previous['universe_hash']
+            or aware(old['cutoff_at']) != aware(previous['cutoff_at'])):
+        raise ValueError('projection_input_mismatch')
+    strict = evaluate(source['universe'], source['catalog'], source['memberships'], source['quotes'],
+        target=old['target_date'], cutoff=old['cutoff_at'], config=frozen_config, calendar=source['calendar'])[0]
+    if (strict['selection_id'] != old['basis_selection_id']
+            or strict['content_hash'] != old['basis_selection_content_hash']
+            or strict['content_hash'] != previous['basis_selection_hash']):
+        raise ValueError('projection_basis_mismatch')
+    return build_observation_selection(strict, source, allow_partial=True,
+        security_events=old['research_coverage'].get('security_events', []))
+
+
+def _summary(project, config, selection_id):
+    path = selection_directory(project, config, selection_id) / 'sector_selection.json'
+    _safe(path, project)
+    if path.stat().st_size > 25_000_000:
+        raise ValueError('invalid_snapshot')
+    with path.open('rb') as stream:
+        raw = stream.read(25_000_001)
+    if len(raw) > 25_000_000:
+        raise ValueError('invalid_snapshot')
+    return json.loads(raw)
+
+
+def read_cross_section(project, config, selection_id, market_day, as_of, *, projection_source=None):
     """The verified brief (or this run) supplies the ID, never a free-form historical path.
 
     The relative selection was built by replaying the strict evaluation against its
@@ -73,15 +110,14 @@ def read_cross_section(project, config, selection_id, market_day, as_of):
         raise ValueError('missing_snapshot')
     project = Path(project).resolve()
     try:
-        path = selection_directory(project, config, selection_id) / 'sector_selection.json'
-        _safe(path, project)
-        if path.stat().st_size > 25_000_000:
-            raise ValueError('invalid_snapshot')
-        with path.open('rb') as stream:
-            raw = stream.read(25_000_001)
-        if len(raw) > 25_000_000:
-            raise ValueError('invalid_snapshot')
-        data = json.loads(raw)
+        if projection_source is None:
+            data = _summary(project, config, selection_id)
+        else:
+            if projection_source['selection_id'] != selection_id:
+                raise ValueError('projection_input_mismatch')
+            _safe(selection_directory(project, config, selection_id), project)
+            data = _project_selection(project, config, projection_source)
+            selection_id = data['selection_id']
         if not isinstance(data, dict):
             raise ValueError('invalid_snapshot')
         verify_selection(data)
@@ -118,6 +154,11 @@ def read_cross_section(project, config, selection_id, market_day, as_of):
         coverage = data.get('research_coverage') or {}
         method = {'taxonomy': data['taxonomy'], 'selection_rule': data['rule_version'],
                   'parameters': data['parameters'], 'market_basis': baseline['basis']}
+        if 'quote_sample_version' in data or 'quote_sample_version' in coverage:
+            if (data.get('quote_sample_version') != QUOTE_SAMPLE_VERSION
+                    or coverage.get('quote_sample_version') != QUOTE_SAMPLE_VERSION):
+                raise ValueError('invalid_snapshot')
+            method['quote_sample_version'] = QUOTE_SAMPLE_VERSION
         section = {'market_as_of_date': market_day, 'cutoff_at': cutoff.isoformat(),
                    'selection_id': selection_id, 'selection_hash': data['content_hash'],
                    'source_hashes': hashes, 'basis_selection_hash': basis_hash, 'universe_hash': data['universe_content_hash'],

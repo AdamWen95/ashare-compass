@@ -36,6 +36,20 @@ def publication_scope(item, start, cutoff, observed_at):
     return 'inside' if high <= end else 'observed_by_cutoff'
 
 
+def decision_has_evidence(value):
+    """Require meaningful lengths at intake and when reusing a frozen review window."""
+    def sufficient(text, minimum, maximum):
+        return (isinstance(text, str) and len(text) <= maximum
+                and sum(ch.isprintable() and not ch.isspace() for ch in text) >= minimum)
+
+    return (isinstance(value, dict) and value.get('schema_version') == 'company-semantic-decision-v1'
+            and value.get('decision') in ('no_adverse_identified', 'adverse', 'review_required')
+            and value.get('reviewer_kind') in ('human', 'assistant_local_review')
+            and sufficient(value.get('rationale'), 10, 3000)
+            and isinstance(value.get('quotes'), list) and 1 <= len(value['quotes']) <= 8
+            and all(sufficient(quote, 8, 500) for quote in value['quotes']))
+
+
 def apply_local_decision(announcement, candidate, text, directory, *, cutoff):
     result = deepcopy(announcement)
     result['semantic_status'] = 'pending'
@@ -52,7 +66,9 @@ def apply_local_decision(announcement, candidate, text, directory, *, cutoff):
     if not path.is_file() or path.stat().st_size > 32768:
         raise ValueError('company_decision_file_invalid')
     value = json.loads(path.read_text(encoding='utf-8'))
-    expected = {'schema_version': 'company-semantic-decision-v1', 'source_id': 'cninfo_company_announcements',
+    if not decision_has_evidence(value):
+        raise ValueError('company_decision_schema_invalid')
+    expected = {'source_id': 'cninfo_company_announcements',
         'security_id': candidate['security_id'], 'symbol': candidate['symbol'],
         'content_hash': body_hash, 'text_hash': hashlib.sha256(text.encode()).hexdigest(),
         'original_url': announcement['original_url']}
@@ -63,13 +79,8 @@ def apply_local_decision(announcement, candidate, text, directory, *, cutoff):
         # A later review cannot rewrite an earlier report. Keep the pending state.
         result['semantic_issue'] = '核查记录时间不属于本期，未用于本期结论'
         return result
-    if (value.get('decision') not in {'no_adverse_identified', 'adverse', 'review_required'}
-            or value.get('reviewer_kind') not in {'human', 'assistant_local_review'}
-            or not isinstance(value.get('rationale'), str) or not 10 <= len(value['rationale']) <= 3000
-            or not isinstance(value.get('quotes'), list) or not 1 <= len(value['quotes']) <= 8):
-        raise ValueError('company_decision_schema_invalid')
     compact = re.sub(r'\s+', '', text)
-    if any(not isinstance(q, str) or not 8 <= len(q) <= 500 or re.sub(r'\s+', '', q) not in compact for q in value['quotes']):
+    if any(re.sub(r'\s+', '', q) not in compact for q in value['quotes']):
         raise ValueError('company_decision_quote_not_in_body')
     result['semantic_decision'] = value
     result['semantic_status'] = 'reviewed'

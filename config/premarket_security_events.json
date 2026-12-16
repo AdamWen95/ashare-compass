@@ -56,6 +56,62 @@
       "verified_at": "2026-11-07T11:19:45.427720+08:00",
       "verification": "reviewed_primary_publication",
       "source_url": "https://static.cninfo.com.cn/finalpage/2026-10-28/1225629444.PDF"
+    },
+    {
+      "event_id": "szse-delisting-20261113-002731",
+      "exchange": "SZSE",
+      "code": "002731",
+      "name": "萃华退",
+      "security_id": "785a5ea5-f136-5bb0-b4e7-a5aba67309c7",
+      "kind": "delisting",
+      "effective_date": "2026-11-13",
+      "published_date": "2026-11-13",
+      "first_observed_at": "2026-12-15T10:58:06+08:00",
+      "verified_at": "2026-12-15T10:58:06+08:00",
+      "verification": "reviewed_primary_publication",
+      "source_url": "https://disc.static.szse.cn/download/disc/disk03/finalpage/2026-11-13/f0878011-459d-4e1b-88c4-4f50876ae48f.PDF"
+    },
+    {
+      "event_id": "sse-delisting-20261204-688121",
+      "exchange": "SSE",
+      "code": "688121",
+      "name": "*ST卓然",
+      "security_id": "e755a632-c544-52c3-a5e1-b1c3af2d30b3",
+      "kind": "delisting",
+      "effective_date": "2026-12-04",
+      "published_date": "2026-11-27",
+      "first_observed_at": "2026-12-15T10:58:06+08:00",
+      "verified_at": "2026-12-15T10:58:06+08:00",
+      "verification": "reviewed_primary_publication",
+      "source_url": "https://www.sse.com.cn/disclosure/announcement/listing/stock/c/c_20261127_10839297.shtml"
+    },
+    {
+      "event_id": "sse-delisting-20261211-688496",
+      "exchange": "SSE",
+      "code": "688496",
+      "name": "*ST清越",
+      "security_id": "a5e3f7fc-635a-500a-931c-2380ee333abd",
+      "kind": "delisting",
+      "effective_date": "2026-12-11",
+      "published_date": "2026-12-05",
+      "first_observed_at": "2026-12-15T10:58:06+08:00",
+      "verified_at": "2026-12-15T10:58:06+08:00",
+      "verification": "reviewed_primary_publication",
+      "source_url": "https://static.cninfo.com.cn/finalpage/2026-12-05/1225709393.PDF"
+    },
+    {
+      "event_id": "szse-delisting-20261214-002717",
+      "exchange": "SZSE",
+      "code": "002717",
+      "name": "*ST岭南",
+      "security_id": "8d7d410d-ee93-535a-8c6d-237b58c8e5dd",
+      "kind": "delisting",
+      "effective_date": "2026-12-14",
+      "published_date": "2026-12-12",
+      "first_observed_at": "2026-12-15T10:58:06+08:00",
+      "verified_at": "2026-12-15T10:58:06+08:00",
+      "verification": "reviewed_primary_publication",
+      "source_url": "https://static.cninfo.com.cn/finalpage/2026-12-12/1225722896.PDF"
     }
   ]
 }

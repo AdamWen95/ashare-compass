@@ -9,6 +9,10 @@ def industry_section(shadow):
         group = shadow['groups'][f'{days}d']
         names = '、'.join(row['name'] for row in group['directions'])
         status = '；'.join(ISSUE_LABELS.get(issue, '该窗口的行业资料未通过核验') for issue in group['issues'])
+        if group.get('projected_sessions'):
+            dates = '、'.join(group['projected_sessions'])
+            note = f'{dates} 使用原报告冻结的行情按本期样本口径重算，原报告排名保留。'
+            status = '；'.join(filter(None, [status, note]))
         available = group['status'] != 'unavailable'
         rows.append([f'{days} 个交易日', names or ('已核验样本中无符合行业' if available else '暂无可列行业'),
                      status or '按已核验样本计算'])
